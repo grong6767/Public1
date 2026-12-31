@@ -3,216 +3,151 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>AR 총격전</title>
+<title>AR 총격 대결</title>
 <style>
-:root{color-scheme:dark;--bg:#17212b;--fg:#f4f8fb;--hit:#ff5a36;--me:#35e0c2}
-*{box-sizing:border-box;margin:0;touch-action:none;user-select:none;-webkit-user-select:none}
-body{background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;overflow:hidden;position:fixed;inset:0}
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0;user-select:none;-webkit-user-select:none}
+body{background:#17212b;color:#f4f8fb;font:16px system-ui,sans-serif}
 video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
-#menu{position:fixed;inset:0;background:var(--bg);display:flex;flex-direction:column;justify-content:safe center;gap:12px;padding:24px;z-index:2;overflow-y:auto}
-#menu,#menu *{touch-action:pan-y}
-#menu>*{flex-shrink:0}
-@media(orientation:landscape){#menu{display:grid;grid-template-columns:1fr 1fr;align-content:safe center}h1,#msg{grid-column:1/-1}}
-h1{font-size:40px}
-input,button{font:inherit;border:2px solid var(--me);border-radius:10px;padding:14px;background:transparent;color:var(--fg)}
-input{user-select:text;-webkit-user-select:text;touch-action:auto}
-button{font-weight:700}
-#solo{background:var(--me);color:var(--bg)}
-#pad{position:fixed;left:0;right:0;bottom:0;padding:16px 16px calc(16px + env(safe-area-inset-bottom));display:none;justify-content:space-between;align-items:flex-end}
-#pad button{background:#17212bcc}
-#fire{width:100px;height:100px;border-radius:50%;background:var(--hit)!important;border-color:var(--fg)!important}
+canvas{touch-action:none}
+#menu{position:fixed;inset:0;z-index:2;background:#17212b;padding:24px;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+input,button{font:inherit;font-weight:700;border:2px solid #35e0c2;border-radius:10px;padding:14px;background:#17212b;color:#f4f8fb}
+input{user-select:text;-webkit-user-select:text}
+#fire{display:none;position:fixed;right:20px;bottom:calc(24px + env(safe-area-inset-bottom));width:100px;height:100px;border-radius:50%;background:#ff5a36;border-color:#fff;touch-action:none}
 </style>
 </head>
 <body>
 <video id="cam" autoplay playsinline muted></video>
 <canvas id="c"></canvas>
 <div id="menu">
-  <h1>AR 총격전</h1>
+  <h1>AR 총격 대결</h1>
+  <p>카메라로 친구를 조준해서 쏘세요. 넓고 안전한 곳에서 주위를 살피며 하세요.</p>
   <input id="name" placeholder="닉네임" maxlength="8">
-  <button id="solo">혼자 연습하기 (봇)</button>
+  <button id="solo">사람 인식 시험하기</button>
   <button id="host">방 만들기</button>
   <input id="code" placeholder="방 코드 4자리" inputmode="numeric" maxlength="4">
   <button id="join">방 참가하기</button>
   <p id="msg" role="status"></p>
 </div>
-<div id="pad">
-  <button id="move">자리 옮기기</button>
-  <button id="fire">발사</button>
-  <button id="center">정면 맞추기</button>
-</div>
+<button id="fire">발사</button>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 <script>
-const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d');
-const PRE='argun-v1-', rnd=(a,b)=>a+Math.random()*(b-a);
-const me={id:'solo',n:'나',x:0,z:0,hp:100,score:0};
-let others={}, bots=[], peer, conns=[], isHost=false, room='', running=false;
-let rawYaw=0, yaw0=null, yaw=0, pitch=0, hasSensor=false;
-let ammo=10, reloadUntil=0, flash=0, hurt=0, safeUntil=0, shells=[], note='', noteUntil=0, ac, W, H, F;
+const $=id=>document.getElementById(id), cv=$('c'), g=cv.getContext('2d'), video=$('cam');
+const PRE='argun-v2-';
+const me={n:'나',hp:100,score:0};
+let foe=null, peer, conn, room='', model, people=[], seenAt=0, running=false, ac, W, H;
+let ammo=10, reloadUntil=0, safeUntil=0, flash=0, hurt=0, note='', noteUntil=0, lastShot=0;
 
-function resize(){const d=devicePixelRatio||1;W=innerWidth;H=innerHeight;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0);F=H/2/Math.tan(Math.PI/6)}
+function resize(){const d=devicePixelRatio||1;W=innerWidth;H=innerHeight;cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0)}
 addEventListener('resize',resize);resize();
-const say=t=>{note=t;noteUntil=Date.now()+2000};
-const wrap=a=>Math.atan2(Math.sin(a),Math.cos(a));
+const say=t=>{note=t;noteUntil=Date.now()+2000;$('msg').textContent=t};
 
-/* 소리 */
-function sound(freq,dur,type='sawtooth',vol=.25){
+function sound(freq,dur,type='sawtooth'){
   if(!ac)return;const o=ac.createOscillator(),v=ac.createGain(),t=ac.currentTime;
   o.type=type;o.frequency.setValueAtTime(freq,t);o.frequency.exponentialRampToValueAtTime(freq/5,t+dur);
-  v.gain.setValueAtTime(vol,t);v.gain.exponentialRampToValueAtTime(.001,t+dur);
+  v.gain.setValueAtTime(.3,t);v.gain.exponentialRampToValueAtTime(.001,t+dur);
   o.connect(v).connect(ac.destination);o.start();o.stop(t+dur);
 }
 
-/* 방향 센서: 폰 뒷면 카메라가 보는 방향 계산 */
-function onTilt(e){
-  if(e.alpha==null||e.beta==null)return;
-  const r=Math.PI/180,a=e.alpha*r,b=e.beta*r,c=e.gamma*r;
-  const x=-(Math.cos(a)*Math.sin(c)+Math.sin(a)*Math.sin(b)*Math.cos(c));
-  const y=-(Math.sin(a)*Math.sin(c)-Math.cos(a)*Math.sin(b)*Math.cos(c));
-  const z=-Math.cos(b)*Math.cos(c);
-  rawYaw=Math.atan2(x,y);pitch=Math.asin(Math.max(-1,Math.min(1,z)));
-  if(!hasSensor){hasSensor=true;yaw0=rawYaw}
-  yaw=wrap(rawYaw-yaw0);
-}
-
-/* 카메라, 센서, 소리 켜기 (버튼을 누른 직후에 해야 함) */
 async function setup(){
   ac=ac||new (window.AudioContext||window.webkitAudioContext)();ac.resume();
-  try{
-    if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission)await DeviceOrientationEvent.requestPermission();
-  }catch(e){}
-  addEventListener('deviceorientation',onTilt);
-  try{
-    $('cam').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
-  }catch(e){say('카메라를 켤 수 없어요 (HTTPS와 권한 확인)')}
-  try{await navigator.wakeLock.request('screen')}catch(e){} // 게임 중 화면 꺼짐 방지
   me.n=$('name').value.trim()||'플레이어';
+  try{
+    if(!video.srcObject)video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+    await video.play();
+    say('사람 인식 준비 중… 잠시 기다려 주세요');
+    model=model||await cocoSsd.load({base:'lite_mobilenet_v2'});
+  }catch(e){say('카메라나 인식 기능을 켤 수 없어요. 권한과 인터넷을 확인하세요');return false}
+  try{await navigator.wakeLock.request('screen')}catch(e){}
+  return true;
 }
-function relocate(){const a=rnd(-Math.PI,Math.PI),d=rnd(1,4);me.x=Math.sin(a)*d;me.z=Math.cos(a)*d}
 function start(){
-  document.activeElement.blur();
-  $('menu').style.display='none';$('pad').style.display='flex';
-  if(!running){running=true;requestAnimationFrame(loop);setInterval(sync,100)}
+  document.activeElement.blur();$('menu').style.display='none';$('fire').style.display='block';
+  if(running)return;running=true;detect();loop();
+  setInterval(()=>send({t:'s',n:me.n,hp:me.hp,score:me.score}),300);
 }
 
-/* 멀티플레이: 방장이 중간에서 메시지를 전달 */
-function send(m){
-  if(isHost)conns.forEach(c=>{if(c.open&&c.peer!==m.id&&c.peer!==m.from)c.send(m)});
-  else if(conns[0]&&conns[0].open)conns[0].send(m);
+/* 사람 인식: 영상은 폰 안에서만 처리되고 전송되지 않음 */
+async function detect(){
+  try{
+    if(video.videoWidth){
+      people=(await model.detect(video,5,.45)).filter(p=>p.class==='person');seenAt=Date.now();
+    }
+  }catch(e){}
+  setTimeout(detect,80);
 }
+/* 영상 좌표를 화면 좌표로 바꾸기 */
+function boxes(){
+  if(Date.now()-seenAt>700)return [];
+  const vw=video.videoWidth,vh=video.videoHeight,s=Math.max(W/vw,H/vh);
+  return people.map(({bbox:[x,y,w,h]})=>({x:x*s+(W-vw*s)/2,y:y*s+(H-vh*s)/2,w:w*s,h:h*s}));
+}
+const aimed=b=>W/2>b.x+b.w*.15&&W/2<b.x+b.w*.85&&H/2>b.y&&H/2<b.y+b.h;
+
+/* 1대1 통신 */
+function send(m){if(conn&&conn.open)conn.send(m)}
 function receive(m){
-  if(!m)return;
-  if(isHost){if(m.to&&m.to!==me.id){const c=conns.find(c=>c.peer===m.to);if(c)c.send(m);return}if(m.t==='s')send(m)}
-  if(m.t==='s')others[m.id]={...m,seen:Date.now()};
-  if(m.to!==me.id)return;
+  if(m.t==='s')foe=m;
   if(m.t==='hit'&&Date.now()>safeUntil){
-    me.hp-=20;hurt=1;sound(120,.3,'square');navigator.vibrate&&navigator.vibrate(120);
-    if(me.hp<=0){send({t:'kill',to:m.from,from:me.id});me.hp=100;relocate();safeUntil=Date.now()+2000;say('쓰러졌어요! 새 자리에서 부활')}
+    me.hp-=20;hurt=1;sound(120,.3,'square');navigator.vibrate&&navigator.vibrate(150);
+    if(me.hp<=0){send({t:'kill'});me.hp=100;safeUntil=Date.now()+5000;say('쓰러졌어요! 5초 동안 무적')}
   }
-  if(m.t==='kill'){me.score+=100;say('처치! +100')}
+  if(m.t==='kill'){me.score++;say('승리! 친구를 쓰러뜨렸어요')}
 }
 function wire(c){
+  conn=c;
   c.on('data',receive);
-  c.on('close',()=>{conns=conns.filter(x=>x!==c);delete others[c.peer];if(!isHost)say('방장과 연결이 끊겼어요')});
+  c.on('open',()=>{start();say('친구와 연결됐어요!')});
+  c.on('close',()=>{if(conn===c){conn=null;foe=null;say('친구와 연결이 끊겼어요')}});
 }
 async function online(host){
-  const code=host?String(Math.floor(rnd(1000,10000))):$('code').value.trim();
-  if(!/^\d{4}$/.test(code)){$('msg').textContent='방 코드 4자리를 입력하세요';return}
-  await setup();
-  if(!window.Peer){$('msg').textContent='통신 라이브러리를 못 불러왔어요. 인터넷을 확인하세요';return}
-  $('msg').textContent='연결 중…';
+  const code=host?String(Math.floor(1000+Math.random()*9000)):$('code').value.trim();
+  if(!/^\d{4}$/.test(code)){say('방 코드 4자리를 입력하세요');return}
+  if(!await setup())return;
   if(peer)peer.destroy();
-  conns=[];others={};bots=[];isHost=host;
+  conn=foe=null;say('연결 중…');
   peer=host?new Peer(PRE+code):new Peer();
-  peer.on('error',e=>{const t='연결 실패: '+e.type+' (다시 눌러 주세요)';$('msg').textContent=t;say(t)});
-  peer.on('open',id=>{
-    me.id=id;relocate();
-    if(host){room=code;start();return}
-    const c=peer.connect(PRE+code);
-    c.on('open',()=>{conns=[c];room=code;start()});
-    wire(c);
+  peer.on('error',e=>say('연결 실패: '+e.type));
+  peer.on('open',()=>{
+    room=code;
+    if(!host){wire(peer.connect(PRE+code));return}
+    start();
+    peer.on('connection',c=>{if(conn&&conn.open){c.close();return}wire(c)});
   });
-  if(host)peer.on('connection',c=>{c.on('open',()=>{conns.push(c);say('새 플레이어 접속!')});wire(c)});
-}
-function sync(){
-  if(!room)return;
-  send({t:'s',id:me.id,n:me.n,x:me.x,z:me.z,hp:me.hp,score:me.score});
-  for(const id in others)if(Date.now()-others[id].seen>4000)delete others[id];
 }
 
-/* 화면 속 위치 계산 */
-function targets(){
-  const t=Date.now()/1000;
-  bots.forEach((b,i)=>{const a=b.a+Math.sin(t*.6+i*2)*.5;b.x=me.x+Math.sin(a)*b.d;b.z=me.z+Math.cos(a)*b.d});
-  return [...bots,...Object.values(others)].map(p=>{
-    const dx=p.x-me.x,dz=p.z-me.z,d=Math.max(.8,Math.hypot(dx,dz)),rel=wrap(Math.atan2(dx,dz)-yaw);
-    return {p,d,rel,front:Math.abs(rel)<1.2,sx:W/2+Math.tan(rel)*F,sy:H/2+Math.tan(pitch)*F,r:F*.3/d};
-  }).sort((a,b)=>b.d-a.d);
-}
 function fire(){
-  if(!running||Date.now()<reloadUntil)return;
-  ammo--;flash=1;sound(700,.15);
-  shells.push({x:W/2+30,y:H-170,vx:rnd(3,7),vy:rnd(-9,-5)});
-  if(!ammo){reloadUntil=Date.now()+1500;ammo=10;say('재장전 중…')}
-  const hit=targets().reverse().find(o=>o.front&&(Math.hypot(W/2-o.sx,H/2-o.sy)<o.r||Math.hypot(W/2-o.sx,H/2-(o.sy+o.r*1.8))<o.r*1.2));
-  if(!hit)return;
-  sound(1400,.12,'sine',.4);me.score+=10;say('명중! +10');
-  const p=hit.p;
-  if(p.bot){p.hp-=20;if(p.hp<=0){me.score+=100;p.hp=100;p.a=rnd(-3,3);p.d=rnd(2,5);say('처치! +100')}}
-  else send({t:'hit',to:p.id,from:me.id});
+  const now=Date.now();
+  if(!running||now<reloadUntil||now-lastShot<400||now<safeUntil)return;
+  lastShot=now;flash=1;sound(700,.15);
+  if(!--ammo){ammo=10;reloadUntil=now+2000;say('재장전 중…')}
+  if(!boxes().some(aimed))return;
+  sound(1400,.12,'sine');
+  if(foe){send({t:'hit'});say('명중!')}else say('사람 명중! (시험)');
 }
 
-/* 그리기 */
-function text(s,x,y,size=16,al='left'){
-  g.font=`700 ${size}px system-ui`;g.textAlign=al;g.lineWidth=4;g.strokeStyle='#000a';g.strokeText(s,x,y);g.fillStyle='#fff';g.fillText(s,x,y);
+function text(s,x,y,al='left',size=18){
+  g.font=`700 ${size}px system-ui`;g.textAlign=al;g.lineWidth=4;g.strokeStyle='#000';g.strokeText(s,x,y);g.fillStyle='#fff';g.fillText(s,x,y);
 }
-function circle(x,y,r,color){g.fillStyle=color;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
 function loop(){
-  g.clearRect(0,0,W,H);const list=targets();
-  list.forEach(o=>{
-    const {p,sx,sy,r}=o;
-    if(!o.front){text(o.rel<0?'◀ '+p.n:p.n+' ▶',o.rel<0?10:W-10,H/2+60,16,o.rel<0?'left':'right');return}
-    const col=p.bot?'#ffb000':'#ff5a36';
-    circle(sx,sy,r,col);g.fillStyle=col;g.fillRect(sx-r,sy+r,r*2,r*1.8);
-    circle(sx-r*.35,sy,r*.15,'#fff');circle(sx+r*.35,sy,r*.15,'#fff');
-    g.fillStyle='#000a';g.fillRect(sx-r,sy-r-14,r*2,8);g.fillStyle='#35e0c2';g.fillRect(sx-r,sy-r-14,r*2*Math.max(0,p.hp)/100,8);
-    text(`${p.n} ${p.score??''}`,sx,sy-r-20,14,'center');
-  });
-  const cx=W/2,cy=H/2;
-  g.strokeStyle='#35e0c2';g.lineWidth=2;g.beginPath();g.arc(cx,cy,16,0,7);
+  g.clearRect(0,0,W,H);const cx=W/2,cy=H/2;let lock=false;
+  boxes().forEach(b=>{const on=aimed(b);lock=lock||on;g.strokeStyle=on?'#ff5a36':'#fff8';g.lineWidth=on?4:2;g.strokeRect(b.x,b.y,b.w,b.h)});
+  g.strokeStyle=lock?'#ff5a36':'#35e0c2';g.lineWidth=3;g.beginPath();g.arc(cx,cy,16,0,7);
   [[1,0],[-1,0],[0,1],[0,-1]].forEach(([x,y])=>{g.moveTo(cx+x*8,cy+y*8);g.lineTo(cx+x*26,cy+y*26)});g.stroke();
-  if(flash>0){
-    g.globalAlpha=flash;g.strokeStyle='#fff36b';g.lineWidth=5;g.beginPath();g.moveTo(cx,H-150);g.lineTo(cx,cy);g.stroke();
-    circle(cx,H-150,30*flash,'#ffb000');g.globalAlpha=1;flash-=.12;
-  }
-  shells=shells.filter(s=>s.y<H);
-  shells.forEach(s=>{s.x+=s.vx;s.y+=s.vy;s.vy+=.6;g.fillStyle='#e8b64c';g.fillRect(s.x,s.y,6,12)});
+  if(flash>0){g.globalAlpha=flash;g.strokeStyle='#fff36b';g.lineWidth=6;g.beginPath();g.moveTo(cx,H-150);g.lineTo(cx,cy);g.stroke();g.globalAlpha=1;flash-=.12}
   if(hurt>0){g.fillStyle=`rgba(255,0,0,${hurt*.5})`;g.fillRect(0,0,W,H);hurt-=.04}
-  text(`체력 ${me.hp}`,14,44,22);text(`점수 ${me.score}`,W-14,44,22,'right');
-  text(room?`방 ${room} (${Object.keys(others).length+1}명)`:'연습 모드',cx,74,16,'center');
-  text(Date.now()<reloadUntil?'재장전':`탄약 ${ammo}`,cx,H-130,16,'center');
-  if(Date.now()<noteUntil)text(note,cx,110,18,'center');
-  if(!hasSensor)text('센서 없음: 화면을 끌어서 둘러보기',cx,140,14,'center');
+  text(`${me.n} 체력 ${me.hp}`,14,40);text(`${me.score}승`,W-14,40,'right');
+  if(foe){text(`${foe.n} 체력 ${foe.hp}`,14,68);text(`${foe.score}승`,W-14,68,'right')}
+  text(room?`방 ${room}${foe?'':' · 친구 기다리는 중'}`:'인식 시험',cx,100,'center');
+  if(Date.now()<noteUntil)text(note,cx,132,'center');
+  text(Date.now()<reloadUntil?'재장전':`탄약 ${ammo}`,20,H-40);
   requestAnimationFrame(loop);
 }
 
-/* 조작: 탭하면 발사, 센서가 없으면 끌어서 회전 */
-document.addEventListener('visibilitychange',()=>{if(running&&!document.hidden&&navigator.wakeLock)navigator.wakeLock.request('screen').catch(()=>{})});
-document.addEventListener('contextmenu',e=>e.preventDefault());
-let drag;
-cv.onpointerdown=e=>{drag={x:e.clientX,y:e.clientY,moved:0};if(hasSensor)fire()};
-cv.onpointermove=e=>{
-  if(!drag||hasSensor)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
-  yaw=wrap(yaw-dx/F);pitch+=dy/F;drag.moved+=Math.abs(dx)+Math.abs(dy);drag.x=e.clientX;drag.y=e.clientY;
-};
-cv.onpointerup=()=>{if(!hasSensor&&drag&&drag.moved<10)fire();drag=null};
-$('fire').onpointerdown=fire;
-$('move').onclick=()=>{relocate();say('자리를 옮겼어요')};
-$('center').onclick=()=>{yaw0=rawYaw;yaw=0;say('지금 방향이 정면이에요')};
-$('solo').onclick=async()=>{
-  await setup();room='';
-  bots=[0,1].map(i=>({bot:true,n:'봇'+(i+1),hp:100,a:i*1.4,d:2+i*1.5,x:0,z:0}));
-  start();
-};
+cv.onpointerdown=fire;$('fire').onpointerdown=fire;
+$('solo').onclick=async()=>{if(await setup()){room='';start()}};
 $('host').onclick=()=>online(true);
 $('join').onclick=()=>online(false);
 </script>
